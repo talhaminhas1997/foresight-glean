@@ -1,65 +1,219 @@
-import Image from "next/image";
+"use client";
+
+import { useCallback, useState } from "react";
+import { OrientationHeader } from "@/components/OrientationHeader";
+import { LeftRail } from "@/components/LeftRail";
+import { WelcomeState } from "@/components/WelcomeState";
+import { ChatView } from "@/components/ChatView";
+import { getConversation } from "@/lib/fixtures/conversations";
+import type {
+  ConversationId,
+  Message as MessageType,
+} from "@/types/foresight";
+
+type ConversationState = {
+  messages: MessageType[];
+};
 
 export default function Home() {
+  const [activeId, setActiveId] = useState<ConversationId | null>(null);
+  const [readIds, setReadIds] = useState<Set<ConversationId>>(new Set());
+  const [state, setState] = useState<Record<string, ConversationState>>({});
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  const handleSelect = useCallback((id: ConversationId) => {
+    setActiveId(id);
+    setError(null);
+    setReadIds((prev) => {
+      if (prev.has(id)) return prev;
+      const next = new Set(prev);
+      next.add(id);
+      return next;
+    });
+    setState((prev) => {
+      if (prev[id]) return prev;
+      const conv = getConversation(id);
+      if (!conv) return prev;
+      return {
+        ...prev,
+        [id]: {
+          messages: [
+            {
+              id: `${id}-opening`,
+              role: "assistant",
+              content: conv.openingMessage,
+            },
+          ],
+        },
+      };
+    });
+  }, []);
+
+  const handleSend = useCallback(
+    async (content: string) => {
+      if (!activeId) return;
+      const userMsg: MessageType = {
+        id: `${activeId}-${Date.now()}-u`,
+        role: "user",
+        content,
+      };
+
+      setError(null);
+      setBusy(true);
+
+      // Append user message synchronously
+      const currentMessages = [
+        ...(state[activeId]?.messages ?? []),
+        userMsg,
+      ];
+
+      setState((prev) => ({
+        ...prev,
+        [activeId]: { messages: currentMessages },
+      }));
+
+      // Prepare placeholder for assistant streaming
+      const assistantId = `${activeId}-${Date.now()}-a`;
+      let buffer = "";
+
+      try {
+        const res = await fetch("/api/chat", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            conversationId: activeId,
+            messages: currentMessages.map((m) => ({
+              role: m.role,
+              content: m.content,
+            })),
+          }),
+        });
+
+        if (!res.ok || !res.body) {
+          let msg = "I'm having trouble reaching my reasoning system. Try again?";
+          try {
+            const data = await res.json();
+            if (data?.error) msg = data.error;
+          } catch {
+            /* ignore */
+          }
+          throw new Error(msg);
+        }
+
+        const reader = res.body.getReader();
+        const decoder = new TextDecoder();
+        let leftover = "";
+
+        // Insert empty assistant message before streaming so user sees position
+        setState((prev) => ({
+          ...prev,
+          [activeId]: {
+            messages: [
+              ...currentMessages,
+              { id: assistantId, role: "assistant", content: "" },
+            ],
+          },
+        }));
+
+        while (true) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          const chunk = leftover + decoder.decode(value, { stream: true });
+          const events = chunk.split("\n\n");
+          leftover = events.pop() ?? "";
+
+          for (const evt of events) {
+            const lines = evt.split("\n");
+            let eventName = "message";
+            let dataStr = "";
+            for (const line of lines) {
+              if (line.startsWith("event: ")) eventName = line.slice(7).trim();
+              else if (line.startsWith("data: ")) dataStr = line.slice(6);
+            }
+            if (!dataStr) continue;
+            let data: unknown;
+            try {
+              data = JSON.parse(dataStr);
+            } catch {
+              continue;
+            }
+
+            if (eventName === "delta") {
+              const d = data as { text: string };
+              buffer += d.text;
+              setState((prev) => {
+                const msgs = prev[activeId]?.messages ?? [];
+                const updated = msgs.map((m) =>
+                  m.id === assistantId ? { ...m, content: buffer } : m,
+                );
+                return { ...prev, [activeId]: { messages: updated } };
+              });
+            } else if (eventName === "error") {
+              const d = data as { message: string };
+              throw new Error(
+                d.message ||
+                  "I'm having trouble reaching my reasoning system. Try again?",
+              );
+            }
+          }
+        }
+      } catch (err) {
+        const msg =
+          err instanceof Error
+            ? err.message
+            : "I'm having trouble reaching my reasoning system. Try again?";
+        setError(msg);
+        // Remove placeholder if it's empty
+        setState((prev) => {
+          const msgs = prev[activeId]?.messages ?? [];
+          const filtered = msgs.filter(
+            (m) => !(m.id === assistantId && m.content === ""),
+          );
+          return { ...prev, [activeId]: { messages: filtered } };
+        });
+      } finally {
+        setBusy(false);
+      }
+    },
+    [activeId, state],
+  );
+
+  const activeMessages = activeId ? state[activeId]?.messages ?? [] : [];
+
   return (
-    <div className="flex flex-col flex-1 items-center justify-center bg-zinc-50 font-sans dark:bg-black">
-      <main className="flex flex-1 w-full max-w-3xl flex-col items-center justify-between py-32 px-16 bg-white dark:bg-black sm:items-start">
-        <Image
-          className="dark:invert"
-          src="/next.svg"
-          alt="Next.js logo"
-          width={100}
-          height={20}
-          priority
+    <div className="h-screen flex flex-col">
+      <OrientationHeader />
+      <div className="flex-1 flex min-h-0">
+        <LeftRail
+          activeId={activeId}
+          onSelect={handleSelect}
+          readIds={readIds}
         />
-        <div className="flex flex-col items-center gap-6 text-center sm:items-start sm:text-left">
-          <h1 className="max-w-xs text-3xl font-semibold leading-10 tracking-tight text-black dark:text-zinc-50">
-            To get started, edit the page.tsx file.
-          </h1>
-          <p className="max-w-md text-lg leading-8 text-zinc-600 dark:text-zinc-400">
-            Looking for a starting point or more instructions? Head over to{" "}
-            <a
-              href="https://vercel.com/templates?framework=next.js&utm_source=create-next-app&utm_medium=appdir-template-tw&utm_campaign=create-next-app"
-              className="font-medium text-zinc-950 dark:text-zinc-50"
-            >
-              Templates
-            </a>{" "}
-            or the{" "}
-            <a
-              href="https://nextjs.org/learn?utm_source=create-next-app&utm_medium=appdir-template-tw&utm_campaign=create-next-app"
-              className="font-medium text-zinc-950 dark:text-zinc-50"
-            >
-              Learning
-            </a>{" "}
-            center.
-          </p>
-        </div>
-        <div className="flex flex-col gap-4 text-base font-medium sm:flex-row">
-          <a
-            className="flex h-12 w-full items-center justify-center gap-2 rounded-full bg-foreground px-5 text-background transition-colors hover:bg-[#383838] dark:hover:bg-[#ccc] md:w-[158px]"
-            href="https://vercel.com/new?utm_source=create-next-app&utm_medium=appdir-template-tw&utm_campaign=create-next-app"
-            target="_blank"
-            rel="noopener noreferrer"
-          >
-            <Image
-              className="dark:invert"
-              src="/vercel.svg"
-              alt="Vercel logomark"
-              width={16}
-              height={16}
+        <main className="flex-1 flex flex-col min-w-0 bg-white">
+          {activeId ? (
+            <ChatView
+              conversationId={activeId}
+              messages={activeMessages}
+              onSend={handleSend}
+              busy={busy}
+              error={error}
             />
-            Deploy Now
-          </a>
-          <a
-            className="flex h-12 w-full items-center justify-center rounded-full border border-solid border-black/[.08] px-5 transition-colors hover:border-transparent hover:bg-black/[.04] dark:border-white/[.145] dark:hover:bg-[#1a1a1a] md:w-[158px]"
-            href="https://nextjs.org/docs?utm_source=create-next-app&utm_medium=appdir-template-tw&utm_campaign=create-next-app"
-            target="_blank"
-            rel="noopener noreferrer"
-          >
-            Documentation
-          </a>
-        </div>
-      </main>
+          ) : (
+            <>
+              <div className="border-b border-[#ececec] px-6 py-3">
+                <div className="text-[14px] font-semibold text-[#0a0a0a]">
+                  Glean Assistant
+                </div>
+                <div className="text-[11.5px] text-[#737373]">
+                  Home
+                </div>
+              </div>
+              <WelcomeState />
+            </>
+          )}
+        </main>
+      </div>
     </div>
   );
 }
